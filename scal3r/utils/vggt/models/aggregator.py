@@ -584,13 +584,28 @@ class Aggregator(nn.Module):
             global_token=global_token,
         )
         return dict(
-            tokens=state["tokens"].cpu(),
-            pos=state["pos"].cpu() if state["pos"] is not None else None,
+            tokens=self._stage(state["tokens"]),
+            pos=self._stage(state["pos"]) if state["pos"] is not None else None,
             B=state["B"],
             S=state["S"],
             P=state["P"],
             C=state["C"],
         )
+
+    def _stage(self, tensor: torch.Tensor | None):
+        """Place runtime state on the configured residency device.
+
+        `state_device` defaults to "cpu" so the released behaviour is
+        unchanged; setting it to the compute device keeps the per-block state
+        resident in VRAM across the whole layer loop, which trades host RAM for
+        the (usually much larger) GPU budget.
+        """
+        if tensor is None:
+            return None
+        target = getattr(self, "state_device", None)
+        if target is None or str(target) == "cpu":
+            return tensor.cpu()
+        return tensor.to(target, non_blocking=True)
 
     def forward_layer(
         self,
@@ -624,8 +639,8 @@ class Aggregator(nn.Module):
             if index + i in self.intermediate_layer_idx:
                 concat_inter = torch.cat([frame_intermediates[i], global_intermediates[i]], dim=-1)
                 if output is not None:
-                    output[index + i] = concat_inter.cpu()
-        return dict(tokens=tokens.cpu(), pos=pos.cpu(), B=B, S=S, P=P, C=C)
+                    output[index + i] = self._stage(concat_inter)
+        return dict(tokens=self._stage(tokens), pos=self._stage(pos), B=B, S=S, P=P, C=C)
 
     def ttt_gradient(
         self,
@@ -717,10 +732,13 @@ class Aggregator(nn.Module):
 
         # Maybe store the intermediate feature for later DPT head decode
         if index in self.intermediate_layer_idx:
-            concat_inter = torch.cat([output[index][..., :C], tokens.view(B, S, P, C).cpu()], dim=-1)
+            tokens_flat = tokens.view(B, S, P, C)
+            # Stored features may be in a narrow dtype; match the live token dtype.
+            prev = output[index][..., :C].to(dtype=tokens_flat.dtype, device=tokens_flat.device)
+            concat_inter = torch.cat([prev, tokens_flat], dim=-1)
             if output is not None:
-                output[index] = concat_inter.cpu()
-        return dict(tokens=tokens.cpu(), pos=pos.cpu(), B=B, S=S, P=P, C=C)
+                output[index] = self._stage(concat_inter)
+        return dict(tokens=self._stage(tokens), pos=self._stage(pos), B=B, S=S, P=P, C=C)
 
 def slice_expand_and_flatten(token_tensor, B, S):
     """

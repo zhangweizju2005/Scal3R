@@ -81,6 +81,7 @@ Important arguments:
 - `--block_size` and `--overlap_size`: control chunking for long-sequence inference.
 - `--save_dpt` and `--save_xyz`: control whether depth maps and point clouds are exported.
 - `--offload_batches`, `--offload_outputs`: control whether to offload batches and outputs to disk.
+- `--state_device` and `--state_dtype`: control where per-block runtime state lives (see [Acceleration](#acceleration)).
 
 By default, inference results are written to `data/result/custom/<tag>/`, and runtime artifacts are written to `data/result/custom/<tag>/runtime/`. The result directory typically contains:
 
@@ -89,6 +90,72 @@ By default, inference results are written to `data/result/custom/<tag>/`, and ru
 - `depths/` when depth export is enabled
 - `points/` when point-cloud export is enabled
 - `runtime/` for runtime artifacts
+
+## Acceleration
+
+This fork adds VRAM-resident runtime state so that large-memory GPUs are used
+instead of being left idle while host RAM becomes the bottleneck.
+
+### Why it matters
+
+The aggregator loop is organized as *layer-first, block-second*: every block's
+state must stay alive across all 24 layers. The released code stages that state
+through host memory (`tokens.cpu()` in `aggregator.py`), so host RAM — not VRAM —
+limits the sequence length. For 518-long-edge inputs (~1004 tokens/frame):
+
+| Frame count | Blocks | Host RAM (released) | VRAM (this fork, bf16 state) |
+|---|---|---|---|
+| 900 | 30 | ~66 GB | ~45 GB |
+| 1678 | 56 | ~124 GB (OOM on 62 GB hosts) | ~74 GB |
+
+### New flags
+
+| Flag | Values | Default | Description |
+|---|---|---|---|
+| `--state_device` | `cpu`, `cuda` | `cpu` | Where per-block aggregator/DPT state resides. `cuda` keeps it in VRAM across the layer loop. |
+| `--state_dtype` | `fp32`, `bf16`, `fp16` | `fp32` | Storage dtype for resident DPT features. `bf16` halves their footprint; features are widened back to fp32 before decoding. |
+
+Both default to the released behaviour, so existing commands are unaffected.
+
+### Example
+
+```bash
+python -m scal3r.run \
+  --input_dir /path/to/images \
+  --block_size 60 --overlap_size 20 \
+  --test_use_amp \
+  --state_device cuda --state_dtype bf16 \
+  --streaming_state 0 --offload_batches 0 --offload_outputs 0
+```
+
+### Measured effect
+
+900 frames, `--block_size 60 --overlap_size 20`, 518px inputs, RTX PRO 6000 (95 GB):
+
+| Configuration | Median ATE | p90 | Max | Time | VRAM |
+|---|---|---|---|---|---|
+| Released (host state, fp32) | 6.51% | 11.49% | 17.72% | 198.2s | 17.3 GB |
+| `--state_device cuda --state_dtype bf16` | 6.54% | 11.52% | 17.75% | **117.9s** | 45.4 GB |
+
+Accuracy shift from bf16 staging is +0.03 percentage points; the 1.68x speedup
+comes from removing the per-layer host round-trip.
+
+### Chunking guidance
+
+`--overlap_size` matters far more than `--block_size` for pose accuracy. Keeping
+the overlap ratio (`overlap_size / block_size`) at or above ~30% avoids Sim3
+pairwise-alignment failures that propagate along the block chain:
+
+| block / overlap | Ratio | Median ATE |
+|---|---|---|
+| 60 / 20 | 33% | 6.5% |
+| 50 / 15 | 30% | 6.3% (isolated outliers to 78%) |
+| 64 / 16 | 25% | 17.6% |
+| 40 / 10 | 25% | 31.6% |
+
+When VRAM is tight, prefer `--streaming_state 1` with an `--offload_dir` on the
+fastest local disk over shrinking the overlap ratio.
+
 
 ## TODOs
 

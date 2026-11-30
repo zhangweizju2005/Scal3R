@@ -340,6 +340,11 @@ def forward(model, batches, args, recorder: StageRecorder | None = None):
                 recorder.record(f'decoder_block_{b:02d}.begin', block_index=int(b))
             batch = materialize_payload(batch_ref)
             rgb_feats = to_cuda(materialize_tensor_dict(dpt_state_refs[b]), args.device)
+            # Features may be stored in a narrow dtype to fit VRAM; decode in fp32.
+            rgb_feats = {
+                key: (value.float() if torch.is_tensor(value) else value)
+                for key, value in rgb_feats.items()
+            }
             rgb = rearrange(batch.meta.rgb, 'b n (h w) c -> b n c h w', h=H, w=W).to(args.device)
 
             cam_maps = model.cam_decoder(rgb_feats)
@@ -690,6 +695,8 @@ def parse_args():
     parser.add_argument('--offload_outputs', type=int, default=0, help='Whether to offload decoded block outputs to disk')
     parser.add_argument('--cleanup_offload', type=int, default=1, help='Whether to remove temporary offload files after finishing')
     parser.add_argument('--offload_dir', type=str, default='', help='Optional directory for temporary offload files; defaults under runtime_dir/offload')
+    parser.add_argument('--state_device', type=str, default='', help="Device for resident runtime state: 'cuda' keeps every block's state in VRAM instead of host RAM (default: cpu, i.e. released behaviour)")
+    parser.add_argument('--state_dtype', type=str, default='', help="Storage dtype for resident DPT features: bf16/fp16/fp32 (default: fp32)")
     parser.add_argument('--probe_dir', type=str, default='', help='Optional directory for step-by-step probe JSON outputs')
     parser.add_argument('--stop_after_stage', type=str, default='', help='Optional exact stage name after which the backend exits early')
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu', help='Device string for inference')
@@ -727,6 +734,10 @@ def main():
         if recorder is not None:
             recorder.record('load_model.begin', config=args.config, checkpoint=args.checkpoint or '')
         sampler, dataset_cfg = build_sampler_from_config(args.config, device, args.checkpoint)
+        # Keep per-block state on the accelerator when asked, instead of round-tripping
+        # every layer through host memory.
+        if args.state_device:
+            sampler.agg_regator.state_device = args.state_device
         if recorder is not None:
             recorder.record(
                 'load_model.done',

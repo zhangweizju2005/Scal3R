@@ -116,16 +116,54 @@ def offload_dpt_state_layer(tensor: torch.Tensor, args, block_index: int, layer_
     return offload_payload(tensor, get_dpt_state_path(args, block_index, layer_index), "dpt_state")
 
 
+def state_device(args):
+    """Device that resident (non-streamed) runtime state should live on.
+
+    Returns None when unset, which keeps the released behaviour of holding
+    state in host memory. Keeping state on the accelerator instead is what
+    makes a large-VRAM card useful: the aggregator loop keeps every block's
+    tokens alive across all layers, so host RAM -- not VRAM -- is normally the
+    binding constraint.
+    """
+    return getattr(args, "state_device", None) or None
+
+
+def state_dtype(args):
+    """Optional storage dtype for resident DPT features (None keeps fp32)."""
+    name = getattr(args, "state_dtype", None)
+    if not name:
+        return None
+    return {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}.get(
+        str(name).lower()
+    )
+
+
+def _to_state_device(tensor: torch.Tensor, args, dtype: torch.dtype | None = None):
+    target = state_device(args)
+    if target is None:
+        return tensor
+    if dtype is not None and tensor.is_floating_point():
+        tensor = tensor.to(dtype)
+    return tensor.to(target, non_blocking=True)
+
+
 def store_agg_state(state: dotdict, args, block_index: int):
     if use_streaming_state(args):
         return offload_agg_state(state, args, block_index)
+    if isinstance(state, dict):
+        return dotdict(
+            {
+                key: (_to_state_device(value, args) if torch.is_tensor(value) else value)
+                for key, value in state.items()
+            }
+        )
     return state
 
 
 def store_dpt_state_layer(tensor: torch.Tensor, args, block_index: int, layer_index: int):
     if use_streaming_state(args):
         return offload_dpt_state_layer(tensor, args, block_index, layer_index)
-    return tensor
+    return _to_state_device(tensor, args, state_dtype(args))
 
 
 def persist_dpt_state(temp_output: dict, dpt_state_refs: dict, args, block_index: int):
