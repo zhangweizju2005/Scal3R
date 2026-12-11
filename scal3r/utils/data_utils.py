@@ -62,6 +62,12 @@ def _normalize_image(image: np.ndarray) -> np.ndarray:
     tensor = torch.from_numpy(image)
     if tensor.ndim >= 3 and tensor.shape[-1] >= 3:
         tensor[..., :3] = tensor[..., [2, 1, 0]]
+        # Decoding with IMREAD_UNCHANGED keeps an alpha channel (RGBA inputs).
+        # The whole pipeline downstream assumes 3 channels -- `reshape(-1, 3)`
+        # in build_preprocessed_frame and the 3-channel check in
+        # Aggregator._prepare_tokens -- so drop alpha here rather than fail.
+        if tensor.shape[-1] > 3:
+            tensor = tensor[..., :3]
     if torch.is_floating_point(tensor):
         return tensor.float().numpy()
     tensor = tensor / torch.iinfo(tensor.dtype).max

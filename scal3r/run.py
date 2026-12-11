@@ -78,6 +78,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--offload_outputs", type=int, default=-1, help="Optional output-offload override.")
     parser.add_argument("--cleanup_offload", type=int, default=-1, help="Optional offload-cleanup override.")
     parser.add_argument(
+        "--state_device",
+        type=str,
+        default="",
+        help="Where per-block runtime state lives: cpu (default) or cuda to keep it in VRAM.",
+    )
+    parser.add_argument(
+        "--state_dtype",
+        type=str,
+        default="",
+        help="Storage dtype for resident DPT features: fp32 (default), bf16 or fp16.",
+    )
+    parser.add_argument(
         "--offload_dir",
         type=str,
         default="",
@@ -123,6 +135,8 @@ def main() -> int:
         offload_batches=args.offload_batches if args.offload_batches >= 0 else None,
         offload_outputs=args.offload_outputs if args.offload_outputs >= 0 else None,
         cleanup_offload=args.cleanup_offload if args.cleanup_offload >= 0 else None,
+        state_device=args.state_device or None,
+        state_dtype=args.state_dtype or None,
         offload_dir=resolve_release_path(args.offload_dir) if args.offload_dir else None,
         probe_dir=resolve_release_path(args.probe_dir) if args.probe_dir else None,
         stop_after_stage=args.stop_after_stage or None,

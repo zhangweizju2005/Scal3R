@@ -31,6 +31,8 @@ class InferenceRequest:
     save_dpt: int | None = None
     save_xyz: int | None = None
     streaming_state: int | None = None
+    state_device: str | None = None
+    state_dtype: str | None = None
     offload_batches: int | None = None
     offload_outputs: int | None = None
     cleanup_offload: int | None = None
@@ -54,6 +56,13 @@ def run_inference(config: dict[str, Any], request: InferenceRequest) -> dict[str
     model_cfg = _get_nested(config, "model", default={}) or {}
     release_root = get_release_root()
 
+    # `data.max_images` in the config is a first-class cap, not just a default for
+    # the CLI flag: backend/load_data also truncates by its own `--max_images`.
+    configured_max_images = int(data_cfg.get("max_images", -1) or -1)
+    max_images = request.max_images if request.max_images is not None else configured_max_images
+    if max_images is not None and max_images <= 0:
+        max_images = None
+
     dataset = ImageFolderDataset(
         input_dir=request.input_dir,
         image_patterns=tuple(
@@ -61,7 +70,7 @@ def run_inference(config: dict[str, Any], request: InferenceRequest) -> dict[str
             for pattern in data_cfg.get("image_patterns", "*.png,*.jpg,*.jpeg,*.bmp").split(",")
             if pattern.strip()
         ),
-        max_images=request.max_images,
+        max_images=max_images,
     )
     image_paths = dataset.list_images()
 
@@ -119,12 +128,18 @@ def run_inference(config: dict[str, Any], request: InferenceRequest) -> dict[str
     )
     if max_align_points_per_frame is not None:
         command.extend(["--max_align_points_per_frame", str(max_align_points_per_frame)])
+    state_device = request.state_device or data_cfg.get("state_device", "") or ""
+    if state_device:
+        command.extend(["--state_device", str(state_device)])
+    state_dtype = request.state_dtype or data_cfg.get("state_dtype", "") or ""
+    if state_dtype:
+        command.extend(["--state_dtype", str(state_dtype)])
     if request.checkpoint:
         command.extend(["--checkpoint", str(request.checkpoint)])
     if request.device:
         command.extend(["--device", request.device])
-    if request.max_images:
-        command.extend(["--max_images", str(request.max_images)])
+    if max_images:
+        command.extend(["--max_images", str(max_images)])
     if request.test_use_amp:
         command.append("--test_use_amp")
     if request.offload_dir:
@@ -158,6 +173,9 @@ def run_inference(config: dict[str, Any], request: InferenceRequest) -> dict[str
         "save_dpt": request.save_dpt if request.save_dpt is not None else data_cfg.get("save_dpt", 1),
         "save_xyz": request.save_xyz if request.save_xyz is not None else data_cfg.get("save_xyz", 1),
         "streaming_state": request.streaming_state if request.streaming_state is not None else data_cfg.get("streaming_state", 0),
+        "state_device": state_device,
+        "state_dtype": state_dtype,
+        "max_images": max_images if max_images is not None else -1,
         "offload_batches": request.offload_batches if request.offload_batches is not None else data_cfg.get("offload_batches", 0),
         "offload_outputs": request.offload_outputs if request.offload_outputs is not None else data_cfg.get("offload_outputs", 0),
         "cleanup_offload": request.cleanup_offload if request.cleanup_offload is not None else data_cfg.get("cleanup_offload", 1),

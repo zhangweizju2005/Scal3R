@@ -9,6 +9,7 @@ from scal3r.utils.ttt_utils import TTTOperator
 from scal3r.utils.vggt.models import Aggregator
 from scal3r.utils.vggt.heads import CameraHead, DPTHead
 from scal3r.utils.console_utils import get_logger, log_exceptions
+from scal3r.utils.runtime_utils import scalarize
 from scal3r.utils.base_utils import DotDict as dotdict, to_plain_dict
 
 logger = get_logger("scal3r.models.scal3r")
@@ -78,13 +79,44 @@ def resolve_checkpoint_path(cfg, checkpoint_path: str | None) -> str:
     return resolve_release_path(ckpt_path)
 
 
+# Keys `Scal3R.__init__` actually reads. Anything else in `model_cfg.sampler_cfg`
+# is silently inert, which makes typos indistinguishable from working settings.
+SAMPLER_CFG_KEYS = (
+    "use_checkpoint",
+    "use_reentrant",
+    "use_chunkwise_checkpoint",
+    "dpt_head_use_checkpoint",
+    "agg_regator_cfg",
+    "cam_decoder_cfg",
+    "xyz_decoder_cfg",
+    "dpt_decoder_cfg",
+)
+
+
 def extract_sampler_cfg(cfg) -> dotdict:
     sampler_cfg = dotdict(to_plain_dict(get_nested(cfg, ["model_cfg", "sampler_cfg"], {})))
     sampler_cfg.pop("_delete_", None)
+    unknown = sorted(set(sampler_cfg) - set(SAMPLER_CFG_KEYS))
+    if unknown:
+        logger.warning(
+            "Ignoring unknown model_cfg.sampler_cfg key(s): %s. Recognised keys: %s",
+            ", ".join(unknown),
+            ", ".join(SAMPLER_CFG_KEYS),
+        )
     return sampler_cfg
 
 
 def _select_cfg_keys(raw_cfg: dotdict, defaults: dotdict) -> dotdict:
+    # Unknown dataset keys used to be dropped without a word, so a typo such as
+    # `prok_max_size` silently kept the default. Warn: the effective value is
+    # the default, which is rarely what the author of the config intended.
+    unknown = sorted(set(raw_cfg) - set(defaults) - {"_delete_"})
+    if unknown:
+        logger.warning(
+            "Ignoring unknown dataset_cfg key(s): %s. Recognised keys: %s",
+            ", ".join(unknown),
+            ", ".join(sorted(defaults)),
+        )
     return dotdict({key: raw_cfg.get(key, value) for key, value in defaults.items()})
 
 
@@ -146,11 +178,27 @@ class Scal3R(nn.Module):
             )
         )
 
+        # The decoder input width is normally derived from the aggregator's
+        # embed_dim (it concatenates frame+global features, hence *2). A `dim_in`
+        # written in the config must win: unconditionally reassigning it made
+        # every `*_decoder_cfg.dim_in` setting a no-op. An explicit value is
+        # detected by comparing against the built-in default, which carries
+        # dim_in=2048 for backwards compatibility.
+        user_decoder_cfgs = {
+            key: to_plain_dict(sampler_cfg[key])
+            for key in ("cam_decoder_cfg", "xyz_decoder_cfg", "dpt_decoder_cfg")
+            if isinstance(sampler_cfg.get(key), dict)
+        }
         if "embed_dim" in self.agg_regator_cfg:
             embed_dim = int(self.agg_regator_cfg["embed_dim"])
-            self.cam_decoder_cfg["dim_in"] = embed_dim * 2
-            self.xyz_decoder_cfg["dim_in"] = embed_dim * 2
-            self.dpt_decoder_cfg["dim_in"] = embed_dim * 2
+            for key, decoder_cfg in (
+                ("cam_decoder_cfg", self.cam_decoder_cfg),
+                ("xyz_decoder_cfg", self.xyz_decoder_cfg),
+                ("dpt_decoder_cfg", self.dpt_decoder_cfg),
+            ):
+                if "dim_in" in user_decoder_cfgs.get(key, {}):
+                    continue  # user pinned it explicitly
+                decoder_cfg["dim_in"] = embed_dim * 2
 
         if "intermediate_layer_idx" in self.agg_regator_cfg:
             intermediate_layer_idx = deepcopy(self.agg_regator_cfg["intermediate_layer_idx"])
@@ -168,9 +216,36 @@ class Scal3R(nn.Module):
         self.dpt_decoder = DPTHead(**self.dpt_decoder_cfg, use_checkpoint=dpt_head_use_checkpoint)
         self.ttt_order = default_ttt_order()
 
+        # Gradient checkpointing only ever short-circuits inside `self.training`
+        # blocks (vision_transformer) or the unreachable `Aggregator.forward`
+        # path (use_chunkwise_checkpoint). Release inference runs `prepare`/
+        # `forward_layer` under eval, so these flags change nothing -- say so
+        # rather than leaving them looking like tuned settings.
+        for flag in ("use_checkpoint", "use_reentrant", "use_chunkwise_checkpoint"):
+            if sampler_cfg.get(flag):
+                logger.warning(
+                    "model_cfg.sampler_cfg.%s=%s has no effect during release inference: "
+                    "gradient checkpointing only applies while training.",
+                    flag,
+                    sampler_cfg[flag],
+                )
+
 
 def extract_dataset_cfg(cfg) -> dotdict:
-    return _select_cfg_keys(_get_dataset_cfg_node(cfg), dataset_cfg_defaults)
+    dataset_cfg = _select_cfg_keys(_get_dataset_cfg_node(cfg), dataset_cfg_defaults)
+    # Release inference never passes intrinsics to the network: `prepare()` is
+    # called with images only, and the per-frame `ixt` built during preprocessing
+    # is dropped when blocks are assembled. Every camera parameter is regressed
+    # from pixels, so this key has no effect on the output. Warn instead of
+    # letting a tuned value look like it was applied.
+    if abs(float(scalarize(dataset_cfg.focal_ratio)) - 1.0) > 1e-9:
+        logger.warning(
+            "val_dataloader_cfg.dataset_cfg.focal_ratio=%.6g has no effect: the release "
+            "pipeline regresses intrinsics from the network and never feeds the "
+            "preprocessing intrinsics to it.",
+            float(scalarize(dataset_cfg.focal_ratio)),
+        )
+    return dataset_cfg
 
 
 @log_exceptions(logger, "Unhandled exception while building SCAL3R model")
